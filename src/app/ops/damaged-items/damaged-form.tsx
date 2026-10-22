@@ -29,7 +29,7 @@ export function DamagedForm() {
     if (!value || pending) return
 
     setPending(true)
-    const result = await callOpsApi<{ ok: boolean; error?: string; status?: string }>('damaged-scan', {
+    const result = await callOpsApi<{ ok: boolean; error?: string; stage?: string }>('damaged-scan', {
       tid: value,
       reason: reason.trim() || null,
     })
@@ -37,14 +37,12 @@ export function DamagedForm() {
     let message: string
     const ok = result.ok
     if (result.ok) {
-      message = 'Marked damaged — pulled out of its sack, excluded from pallet/sale.'
+      message = 'Marked damaged — pulled out of its sack/pallet, excluded from sale.'
       router.refresh()
     } else if (result.error === 'not_found') {
       message = 'Unknown TID.'
-    } else if (result.error === 'not_in_sack') {
-      message = 'This TID isn’t currently in a sack.'
-    } else if (result.error === 'sack_not_closed') {
-      message = `This TID’s sack isn’t closed (status: ${result.status ?? 'unknown'}) — close it first.`
+    } else if (result.error === 'already_terminal') {
+      message = `Too late to pull this one — it's already ${result.stage ?? 'past the point of no return'}.`
     } else {
       message = result.error ?? 'Scan failed.'
     }

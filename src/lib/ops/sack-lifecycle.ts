@@ -44,13 +44,18 @@ export async function repackScan(email: string, tid: string, station: string | n
   })
 }
 
-// record_damaged_scan(tid, reason, station) — pulls one TID out of a CLOSED sack
-// (before it's formally stripped) when the operator opens the sack and finds it
-// damaged/leaking. Clears sack_id the same way repack_scan does, so strip_sack's
-// bulk-advance and assign_pallet's sack-based consolidation both naturally skip it —
-// no changes needed to either. Gated on the sack still being CLOSED (not yet
-// stripped) since that's the realistic window: the operator opens a closed sack to
-// sort it, finds damage, scans it out, then runs Strip & Consolidate on what's left.
+// record_damaged_scan(tid, reason, station) — pulls one TID out of whatever it's
+// currently in (sack and/or pallet) when an operator discovers it's damaged/leaking.
+// Originally gated on the parcel's sack still being CLOSED (the "open a closed sack
+// to strip it" window) — but a sack keeps its row (and its parcel's sack_id) through
+// strip and consolidation, just changing status (CLOSED -> STRIPPED -> ON_PALLET), so
+// that check rejected every TID found damaged after Strip & Consolidate ran, even
+// though it's not too late to pull it from a still-unsold pallet. Gated on
+// current_stage instead: allowed any time before the parcel is endorsed/sold/shipped
+// out. Clears both sack_id and pallet_id so it's excluded from whatever it was
+// headed into, regardless of which one (if either) it was currently sitting in.
+const DAMAGE_BLOCKED_STAGES = new Set(['ENDORSED', 'SOLD', 'OUTBOUND', 'DAMAGED'])
+
 export async function recordDamagedScan(
   email: string,
   tid: string,
@@ -58,23 +63,16 @@ export async function recordDamagedScan(
   station: string | null
 ) {
   return withTransaction(async (conn) => {
-    const parcelRows = await queryRows<{ tid: string; sack_id: number | null }>(
-      conn,
-      'select tid, sack_id from parcel where tid = ? for update',
-      [tid]
-    )
+    const parcelRows = await queryRows<{
+      tid: string
+      sack_id: number | null
+      pallet_id: number | null
+      current_stage: string
+    }>(conn, 'select tid, sack_id, pallet_id, current_stage from parcel where tid = ? for update', [tid])
     const parcel = parcelRows[0]
     if (!parcel) return { ok: false, error: 'not_found' }
-    if (parcel.sack_id == null) return { ok: false, error: 'not_in_sack' }
-
-    const sackRows = await queryRows<{ sack_id: number; status: string; area: string }>(
-      conn,
-      'select sack_id, status, area from sack where sack_id = ? for update',
-      [parcel.sack_id]
-    )
-    const sack = sackRows[0]
-    if (!sack || sack.status !== 'CLOSED') {
-      return { ok: false, error: 'sack_not_closed', status: sack?.status ?? null }
+    if (DAMAGE_BLOCKED_STAGES.has(parcel.current_stage)) {
+      return { ok: false, error: 'already_terminal', stage: parcel.current_stage }
     }
 
     await execute(
@@ -85,13 +83,13 @@ export async function recordDamagedScan(
     await execute(
       conn,
       `update parcel
-          set current_stage = 'DAMAGED', sack_id = null,
+          set current_stage = 'DAMAGED', sack_id = null, pallet_id = null,
               damaged_at = current_timestamp(6), damaged_by = ?, damage_reason = ?, updated_at = current_timestamp(6)
         where tid = ?`,
       [email, reason, tid]
     )
 
-    return { ok: true, tid, sack_id: sack.sack_id, area: sack.area }
+    return { ok: true, tid, sack_id: parcel.sack_id, pallet_id: parcel.pallet_id }
   })
 }
 

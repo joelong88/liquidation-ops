@@ -6,9 +6,11 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 export function OverviewDateFilter({
   defaultFrom,
   defaultTo,
+  resetLabel = 'Reset (last 7 days)',
 }: {
   defaultFrom: string
   defaultTo: string
+  resetLabel?: string
 }) {
   const router = useRouter()
   const pathname = usePathname()
@@ -70,7 +72,7 @@ export function OverviewDateFilter({
         onClick={reset}
         className="rounded-md border border-neutral-300 px-4 py-2 text-sm font-medium text-neutral-700 hover:border-neutral-500"
       >
-        Reset (last 7 days)
+        {resetLabel}
       </button>
     </form>
   )
