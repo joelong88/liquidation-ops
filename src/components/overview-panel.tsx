@@ -122,13 +122,48 @@ export async function OverviewPanel({ from, to }: { from?: string; to?: string }
     Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate() - daysSinceMonday)
   )
 
-  const [parcelRows, eventRows, sackEventRows, palletEventRows, stuckAtFirstScan] = await Promise.all([
-    query<ParcelRow>(
-      `select p.tid, p.parcel_category, p.current_stage, p.effective_value, p.pallet_id, p.batch_id, s.area as sack_area
-         from parcel p
-         left join sack s on s.sack_id = p.sack_id`
-    ),
-    query<StageEventRow>(
+  // The dashboard used to pull EVERY parcel (no WHERE, no LIMIT) just to compute
+  // stage/facility counts, then build a giant `tid in (...)` list from the
+  // liquidation-area subset (tens of thousands of parcels, since nothing has been
+  // sold) to look up aging data — a query whose parameter list scales with total
+  // inventory and keeps growing every day. That combination is what finally tipped
+  // the page over into a reliable 502 (gateway upstream timeout) once inventory grew
+  // past whatever size it could still finish in. Counts/GMV now come from SQL-side
+  // aggregates below, and the only row-level parcel data fetched is scoped to the
+  // two inventory areas that actually need per-row aging/pallet/batch joins.
+  const [stageCountsRaw, facilityCountsRaw, inventoryParcels, eventRows, sackEventRows, palletEventRows, stuckAtFirstScan] =
+    await Promise.all([
+      query<{ current_stage: string; cnt: number; gmv: number }>(
+        `select current_stage, count(*) as cnt, coalesce(sum(effective_value), 0) as gmv
+           from parcel
+          group by current_stage`
+      ),
+      query<{ facility: string; cnt: number }>(
+        `select
+            case
+              when p.current_stage = 'IN_STORAGE' then 'TTXB Storage Area'
+              when p.current_stage = 'STRIPPED' and s.area = 'STORAGE' then 'Awaiting pallet consolidation (ex-Storage)'
+              when p.current_stage = 'STRIPPED' then 'Liquidation Area'
+              when p.current_stage in ('IN_LIQUIDATION_AREA', 'ON_PALLET', 'ENDORSED', 'SOLD') then 'Liquidation Area'
+              when p.current_stage = 'RECEIVED' then 'Not yet placed (post First Scan)'
+              when p.current_stage = 'REPACKED' then 'Repacked (exited)'
+              when p.current_stage = 'OUTGOING' then 'Shipped out'
+              else p.current_stage
+            end as facility,
+            count(*) as cnt
+           from parcel p
+           left join sack s on s.sack_id = p.sack_id
+          group by facility`
+      ),
+      query<ParcelRow>(
+        `select p.tid, p.parcel_category, p.current_stage, p.effective_value, p.pallet_id, p.batch_id, s.area as sack_area
+           from parcel p
+           left join sack s on s.sack_id = p.sack_id
+          where p.current_stage = 'IN_STORAGE'
+             or p.current_stage in ('IN_LIQUIDATION_AREA', 'ON_PALLET', 'ENDORSED', 'SOLD')
+             or (p.current_stage = 'STRIPPED' and (s.area is null or s.area <> 'STORAGE'))`
+      ),
+      query<StageEventRow>(
       `select se.stage, se.event_ts, se.scanned_by, p.parcel_category
          from stage_event se
          left join parcel p on p.tid = se.tid
@@ -219,8 +254,8 @@ export async function OverviewPanel({ from, to }: { from?: string; to?: string }
   // exactly "inbounded minus outbounded" by construction (a parcel only ever holds one
   // stage). Storage-side, once stripped a parcel has left Storage regardless of
   // whether it's reached a pallet yet — it just isn't in either bucket for that window.
-  const ttxbStorageParcels = parcelRows.filter((p) => p.current_stage === 'IN_STORAGE')
-  const liquidationParcels = parcelRows.filter((p) => facilityFor(p) === 'Liquidation Area')
+  const ttxbStorageParcels = inventoryParcels.filter((p) => p.current_stage === 'IN_STORAGE')
+  const liquidationParcels = inventoryParcels.filter((p) => facilityFor(p) === 'Liquidation Area')
   const liquidationSoldParcels = liquidationParcels.filter((p) => p.current_stage === 'SOLD')
   const liquidationNotSoldParcels = liquidationParcels.filter((p) => p.current_stage !== 'SOLD')
 
@@ -245,13 +280,17 @@ export async function OverviewPanel({ from, to }: { from?: string; to?: string }
     count: dailyEntryMap.get(key) ?? 0,
   }))
 
-  const ttxbStorageTids = ttxbStorageParcels.map((p) => p.tid)
-  const ttxbEntryForBacklog = ttxbStorageTids.length
-    ? await query<{ tid: string; event_ts: string }>(
-        "select tid, event_ts from stage_event where stage = 'IN_STORAGE' and tid in (?)",
-        [ttxbStorageTids]
-      )
-    : []
+  // Scoped via a join on the parcel's CURRENT stage rather than passing a
+  // `tid in (...)` list built from ttxbStorageParcels — that list's size scales with
+  // total TTXB Storage inventory and is exactly the pattern that made this page
+  // unusable once inventory grew large (see the comment on the main query above).
+  const ttxbEntryForBacklog = await query<{ tid: string; event_ts: string }>(
+    `select se.tid, min(se.event_ts) as event_ts
+       from stage_event se
+       join parcel p on p.tid = se.tid
+      where se.stage = 'IN_STORAGE' and p.current_stage = 'IN_STORAGE'
+      group by se.tid`
+  )
   const earliestEntryByTid = new Map<string, string>()
   for (const e of ttxbEntryForBacklog) {
     const existing = earliestEntryByTid.get(e.tid)
@@ -265,13 +304,22 @@ export async function OverviewPanel({ from, to }: { from?: string; to?: string }
   // non-TTXB parcels, but TTXB parcels arriving via pallet consolidation skip that
   // scan entirely — for those, the pallet's assembled_at (set when the first sack/TID
   // lands on it) is the best available proxy for when the parcel reached the area.
-  const liquidationTids = liquidationParcels.map((p) => p.tid)
-  const liqEntryEvents = liquidationTids.length
-    ? await query<{ tid: string; event_ts: string }>(
-        "select tid, event_ts from stage_event where stage = 'IN_LIQUIDATION_AREA' and tid in (?)",
-        [liquidationTids]
-      )
-    : []
+  // Same fix as the TTXB backlog query above: joined on the parcel's current
+  // facility instead of a `tid in (...)` list sized by total Liquidation Area
+  // inventory — this was the single biggest offender, since that area only grows
+  // (nothing had been sold) and could reach tens of thousands of TIDs.
+  const liqEntryEvents = await query<{ tid: string; event_ts: string }>(
+    `select se.tid, min(se.event_ts) as event_ts
+       from stage_event se
+       join parcel p on p.tid = se.tid
+       left join sack s on s.sack_id = p.sack_id
+      where se.stage = 'IN_LIQUIDATION_AREA'
+        and (
+          p.current_stage in ('IN_LIQUIDATION_AREA', 'ON_PALLET', 'ENDORSED', 'SOLD')
+          or (p.current_stage = 'STRIPPED' and (s.area is null or s.area <> 'STORAGE'))
+        )
+      group by se.tid`
+  )
   const liqEntryByTid = new Map<string, string>()
   for (const e of liqEntryEvents) {
     const existing = liqEntryByTid.get(e.tid)
@@ -323,11 +371,7 @@ export async function OverviewPanel({ from, to }: { from?: string; to?: string }
     ? timeToSaleDays.reduce((s, d) => s + d, 0) / timeToSaleDays.length
     : null
 
-  const facilityCounts = new Map<string, number>()
-  for (const p of parcelRows) {
-    const f = facilityFor(p)
-    facilityCounts.set(f, (facilityCounts.get(f) ?? 0) + 1)
-  }
+  const facilityCounts = new Map<string, number>(facilityCountsRaw.map((r) => [r.facility, Number(r.cnt)]))
 
   function receivedCountsSince(start: Date) {
     const inWindow = eventRows.filter((e) => e.stage === 'RECEIVED' && new Date(e.event_ts).getTime() >= start.getTime())
@@ -362,9 +406,10 @@ export async function OverviewPanel({ from, to }: { from?: string; to?: string }
   const last7Label = `Last 7 days (${formatDateShort(sevenDayStart)} – ${formatDateShort(nowDate)})`
   const mtdLabel = `Month to date (${formatDateShort(mtdStart)} – ${formatDateShort(nowDate)})`
 
+  const stageCountsByCode = new Map(stageCountsRaw.map((r) => [r.current_stage, r]))
   const stageCounts = STAGE_META.map((s) => {
-    const rows = parcelRows.filter((p) => p.current_stage === s.code)
-    return { ...s, count: rows.length, gmv: gmvOf(rows) }
+    const row = stageCountsByCode.get(s.code)
+    return { ...s, count: Number(row?.cnt ?? 0), gmv: Number(row?.gmv ?? 0) }
   })
   const maxStageCount = Math.max(1, ...stageCounts.map((s) => s.count))
   const totalGmv = gmvOf(ttxbStorageParcels) + gmvOf(liquidationParcels)
