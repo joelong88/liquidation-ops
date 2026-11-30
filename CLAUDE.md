@@ -3,7 +3,7 @@
 <!-- BEGIN substrait-app contract (v7) — managed by the substrait plugin (link/deploy); edits inside this block are overwritten on update. Delete the whole block to opt out. -->
 ## Substrait deployment
 
-**Linked app:** `liquidation-ops-2` — https://liquidation-ops-2.ninjavan.apps.substrait.build
+**Linked app:** `liquidation-ops-2` — https://liquidation-ops-2.prod.ninjavan.apps.ninjavan.substrait.build
 
 This project deploys to the **Substrait platform** (linked via the gitignored
 `.substrait/config.json`). Deploy with **`/substrait:deploy`** (packages source-only,
