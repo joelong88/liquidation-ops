@@ -31,7 +31,16 @@ export default async function BatchesPage() {
   const profile = await requireRole(['recovery_team', 'finance_team', 'owner'])
   if (!profile) return <AccessRestricted />
 
-  const [batches, endorsedPallets, allPallets, palletParcels, batchParcels, sales] = await Promise.all([
+  // palletParcels/batchParcels used to be a `select ... from parcel where pallet_id
+  // is not null` (and the batch_id equivalent) fetching one row per parcel ever
+  // palletized/batched to total it up in JS — that set only ever grows (pallet_id
+  // and batch_id are never cleared once set) and was the same unbounded-scan shape
+  // as the dashboard 502 bug fixed earlier this session. Replaced with group-by
+  // aggregates: the DB does the counting/summing, and the per-TID manifest detail
+  // (which genuinely does need row-level data) is now fetched lazily per pallet,
+  // only when someone expands it — see /api/ops/pallet-manifest and
+  // pallet-manifest-row.tsx.
+  const [batches, endorsedPallets, allPallets, palletTotals, batchTotals, sales] = await Promise.all([
     query<BatchRow>(
       `select b.batch_id, b.batch_number, b.batch_type, b.status, b.ceiling_price, b.floor_price, b.month,
               (select count(*) from parcel p where p.batch_id = b.batch_id) as parcel_count
@@ -44,38 +53,26 @@ export default async function BatchesPage() {
     query<PalletRow>(
       'select pallet_id, pallet_code, status, batch_id, assembled_at, endorsed_at, outgoing_at from pallet order by assembled_at desc'
     ),
-    query<{ pallet_id: number | null; tid: string; effective_value: number | null; manual_value_item_description: string | null }>(
-      'select pallet_id, tid, effective_value, manual_value_item_description from parcel where pallet_id is not null'
+    query<{ pallet_id: number; tid_count: number; gmv: number }>(
+      `select pallet_id, count(*) as tid_count, coalesce(sum(effective_value), 0) as gmv
+         from parcel
+        where pallet_id is not null
+        group by pallet_id`
     ),
-    query<{ batch_id: number | null; effective_value: number | null }>(
-      'select batch_id, effective_value from parcel where batch_id is not null'
+    query<{ batch_id: number; gmv: number }>(
+      `select batch_id, coalesce(sum(effective_value), 0) as gmv
+         from parcel
+        where batch_id is not null
+        group by batch_id`
     ),
     query<{ batch_id: number | null; sale_amount: number; payment_status: string }>(
       'select batch_id, sale_amount, payment_status from sale where batch_id is not null'
     ),
   ])
 
-  const tidCountByPallet = new Map<number, number>()
-  const gmvByPallet = new Map<number, number>()
-  const manifestByPallet = new Map<number, { tid: string; description: string | null; gmv: number }[]>()
-  for (const p of palletParcels) {
-    if (p.pallet_id == null) continue
-    tidCountByPallet.set(p.pallet_id, (tidCountByPallet.get(p.pallet_id) ?? 0) + 1)
-    gmvByPallet.set(p.pallet_id, (gmvByPallet.get(p.pallet_id) ?? 0) + (Number(p.effective_value) || 0))
-    const items = manifestByPallet.get(p.pallet_id) ?? []
-    items.push({
-      tid: p.tid,
-      description: p.manual_value_item_description,
-      gmv: Number(p.effective_value) || 0,
-    })
-    manifestByPallet.set(p.pallet_id, items)
-  }
-
-  const gmvByBatch = new Map<number, number>()
-  for (const p of batchParcels) {
-    if (p.batch_id == null) continue
-    gmvByBatch.set(p.batch_id, (gmvByBatch.get(p.batch_id) ?? 0) + (Number(p.effective_value) || 0))
-  }
+  const tidCountByPallet = new Map(palletTotals.map((p) => [p.pallet_id, Number(p.tid_count)]))
+  const gmvByPallet = new Map(palletTotals.map((p) => [p.pallet_id, Number(p.gmv)]))
+  const gmvByBatch = new Map(batchTotals.map((b) => [b.batch_id, Number(b.gmv)]))
 
   const saleByBatch = new Map<number, { sale_amount: number; payment_status: string }>()
   for (const s of sales) {
@@ -241,10 +238,11 @@ export default async function BatchesPage() {
             {palletRows.map((p) => (
               <PalletManifestRow
                 key={p.pallet_id}
+                palletId={p.pallet_id}
                 palletCode={p.pallet_code}
                 status={p.status}
                 gmv={p.gmv}
-                items={manifestByPallet.get(p.pallet_id) ?? []}
+                tidCount={p.tidCount}
               />
             ))}
             {palletRows.length === 0 && <p className="text-sm text-neutral-400">No pallets yet.</p>}
